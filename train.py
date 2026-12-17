@@ -7,9 +7,10 @@ KCB-OCR 训练脚本（S4）
 - 分片：每次跑 --epochs 轮，每轮存 checkpoint，断了从最近 checkpoint 续
 
 用法
-  python3 train.py --epochs 1                 # 跑 1 轮（约 3.2 分钟），存 ckpt/epoch_1
+  python3 train.py --epochs 1                 # 跑 1 轮，存 ckpt/epoch_1
   python3 train.py --epochs 5 --resume        # 接着跑到第 5 轮
   python3 train.py --steps 300                # 只跑 300 步，用来冒烟看 loss 降不降
+  python3 train.py --threads 6                # 平板用 6 线程，小机器用 2
 """
 import argparse
 import os
@@ -43,6 +44,18 @@ def build_model(C, lr):
     return tf.keras.Model(inp, out)
 
 
+def mem_mb():
+    """当前进程实际占用物理内存（VmRSS，单位 MB）；读不到返回 -1。"""
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) / 1024.0
+    except Exception:
+        pass
+    return -1.0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--npz", default=os.path.join(HERE, "s2", "data_12k.npz"))
@@ -55,11 +68,12 @@ def main():
     ap.add_argument("--no-empty-epochs", type=int, default=2, help="前 N 轮先不喂空课样本（课程学习，防 CTC 塌成全 blank）")
     ap.add_argument("--holdout", type=int, default=128, help="每轮在固定验证集上测整串正确率")
     ap.add_argument("--out", default=os.path.join(HERE, "ckpt"))
+    ap.add_argument("--threads", type=int, default=6, help="TF 算子内并行线程数：平板 6，小机器 2")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
 
     import tensorflow as tf
-    tf.config.threading.set_intra_op_parallelism_threads(2)
+    tf.config.threading.set_intra_op_parallelism_threads(args.threads)
     tf.config.threading.set_inter_op_parallelism_threads(1)
     log = open(os.path.join(args.out, "train_log.txt"), "a", encoding="utf-8")
 
@@ -90,10 +104,10 @@ def main():
         Y = np.concatenate(parts).astype(np.int32)
         YLEN = np.array(lens2, np.int32)
     N = X.shape[0]
-    P("[data] %d 条  C=%d  x=%s  标签均长 %.1f" % (N, C, X.shape, YLEN.mean()))
+    P("[data] %d 条  C=%d  x=%s  标签均长 %.1f  内存 %.0fMB" % (N, C, X.shape, YLEN.mean(), mem_mb()))
 
     model = build_model(C, args.lr)
-    P("[model] 参数量 {:,} ({:.3f}M)".format(model.count_params(), model.count_params() / 1e6))
+    P("[model] 参数量 {:,} ({:.3f}M)  线程 %d".format(model.count_params(), model.count_params() / 1e6) % args.threads)
     opt = tf.keras.optimizers.Adam(args.lr)
 
     start_ep = 0
@@ -160,8 +174,8 @@ def main():
         run = 0.0
         nb = 0
         n_batch = max(1, len(pool) // args.batch)
-        P("[epoch %d] 开始  %d 步（batch %d，池 %d 条）  lr %.1e" % (
-            ep + 1, n_batch, args.batch, len(pool), lr_ep))
+        P("[epoch %d] 开始  %d 步（batch %d，池 %d 条）  lr %.1e  内存 %.0fMB" % (
+            ep + 1, n_batch, args.batch, len(pool), lr_ep, mem_mb()))
         for xb, lab, lens in batch_iter(args.batch, seed=1000 + ep, pool=pool):
             with tf.GradientTape() as tape:
                 logits = model(xb, training=True)
@@ -179,9 +193,9 @@ def main():
                 el = time.time() - t0
                 sps = el / nb
                 left = max(0, n_batch - nb)
-                P("  ep%d step %d/%d  %5.1f%%  loss %.2f  lr %.1e  %.2fs/step  已用 %.1fm  剩 %.1fm  [池 %d 条]" % (
+                P("  ep%d step %d/%d  %5.1f%%  loss %.2f  lr %.1e  %.2fs/step  内存 %.0fMB  已用 %.1fm  剩 %.1fm  [池 %d 条]" % (
                     ep + 1, nb, n_batch, 100.0 * nb / n_batch, run / nb, lr_ep, sps,
-                    el / 60.0, sps * left / 60.0, len(pool)))
+                    mem_mb(), el / 60.0, sps * left / 60.0, len(pool)))
             if stop_step and step_done >= stop_step:
                 P("[stop] 达到 --steps %d，本轮强制存盘" % stop_step)
                 model.save_weights(os.path.join(args.out, "epoch_%d_partial.weights.h5" % (ep + 1)))
@@ -190,10 +204,10 @@ def main():
         p = os.path.join(args.out, "epoch_%d.weights.h5" % (ep + 1))
         model.save_weights(p)
         ok, tot = eval_holdout()
-        P("[epoch %d] loss %.3f  验证整串正确 %d/%d = %.1f%%  用时 %.1f 分钟" % (
-            ep + 1, run / max(nb, 1), ok, tot, 100.0 * ok / tot, (time.time() - t0) / 60))
+        P("[epoch %d] loss %.3f  验证整串正确 %d/%d = %.1f%%  当前内存 %.0fMB  用时 %.1f 分钟" % (
+            ep + 1, run / max(nb, 1), ok, tot, 100.0 * ok / tot, mem_mb(), (time.time() - t0) / 60))
 
-    P("[done] 总用时 %.1f 分钟" % ((time.time() - t_all) / 60))
+    P("[done] 总用时 %.1f 分钟  末内存 %.0fMB" % ((time.time() - t_all) / 60, mem_mb()))
 
 
 if __name__ == "__main__":
