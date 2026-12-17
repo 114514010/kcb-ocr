@@ -1,0 +1,8 @@
+# 训练与导出
+# 本机实测环境：Python 3.12.11 + TF-cpu 2.22.0；GPU 上装 tensorflow[and-cuda]==2.16.1 即可
+tensorflow>=2.14
+numpy<2
+pillow
+
+# 可选：只在用 opencv 做额外检查时需要
+# opencv-python-headless
