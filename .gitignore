@@ -1,0 +1,18 @@
+# 数据集、权重、产物 —— 不进仓库
+s2/
+ckpt*/
+out/
+s6/
+
+*.npz
+*.weights.h5
+*.tflite
+
+# 真实课表素材（可能含学校名/班级名），永不公开
+*.apk
+download/
+cells*/
+
+__pycache__/
+*.pyc
+.DS_Store
