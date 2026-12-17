@@ -7,7 +7,7 @@ KCB-OCR 训练脚本（S4）
 - 分片：每次跑 --epochs 轮，每轮存 checkpoint，断了从最近 checkpoint 续
 
 用法
-  python3 train.py --epochs 1                 # 跑 1 轮，存 ckpt/epoch_1
+  python3 train.py --epochs 1                 # 跑 1 轮（约 3.2 分钟），存 ckpt/epoch_1
   python3 train.py --epochs 5 --resume        # 接着跑到第 5 轮
   python3 train.py --steps 300                # 只跑 300 步，用来冒烟看 loss 降不降
 """
@@ -159,6 +159,9 @@ def main():
         t0 = time.time()
         run = 0.0
         nb = 0
+        n_batch = max(1, len(pool) // args.batch)
+        P("[epoch %d] 开始  %d 步（batch %d，池 %d 条）  lr %.1e" % (
+            ep + 1, n_batch, args.batch, len(pool), lr_ep))
         for xb, lab, lens in batch_iter(args.batch, seed=1000 + ep, pool=pool):
             with tf.GradientTape() as tape:
                 logits = model(xb, training=True)
@@ -173,8 +176,12 @@ def main():
             nb += 1
             step_done += 1
             if nb % 20 == 0:
-                P("  ep%d step %d loss %.2f lr %.1e %.2fs/step  [池 %d 条]" % (
-                    ep + 1, nb, run / nb, lr_ep, (time.time() - t0) / nb, len(pool)))
+                el = time.time() - t0
+                sps = el / nb
+                left = max(0, n_batch - nb)
+                P("  ep%d step %d/%d  %5.1f%%  loss %.2f  lr %.1e  %.2fs/step  已用 %.1fm  剩 %.1fm  [池 %d 条]" % (
+                    ep + 1, nb, n_batch, 100.0 * nb / n_batch, run / nb, lr_ep, sps,
+                    el / 60.0, sps * left / 60.0, len(pool)))
             if stop_step and step_done >= stop_step:
                 P("[stop] 达到 --steps %d，本轮强制存盘" % stop_step)
                 model.save_weights(os.path.join(args.out, "epoch_%d_partial.weights.h5" % (ep + 1)))
