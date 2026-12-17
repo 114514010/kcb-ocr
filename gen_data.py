@@ -277,14 +277,20 @@ def main():
         n = int(sys.argv[2]) if len(sys.argv) > 2 else 12000
         X = np.zeros((n, IN_H, IN_W), np.uint8)
         ys, ylens, texts = [], [], []
+        import time as _t
+        _t0 = _t.time()
         for i in range(n):
             x, y = make_one(words, wprob, char2idx)
             X[i] = (x * 255).astype(np.uint8)
             ys.append(y)
             ylens.append(len(y))
             texts.append("".join(lines[j] for j in y))
-            if (i + 1) % 2000 == 0:
-                print("  %d/%d" % (i + 1, n), flush=True)
+            if (i + 1) % 500 == 0:
+                el = _t.time() - _t0
+                sps = el / (i + 1)
+                print("  生成 %d/%d  %5.1f%%  %.0f 张/秒  已用 %.1fs  剩 %.0fs" % (
+                    i + 1, n, 100.0 * (i + 1) / n, 1.0 / max(sps, 1e-9), el, sps * (n - i - 1)),
+                    flush=True)
         yflat = np.concatenate(ys) if ys else np.zeros(0, np.int32)
         np.savez_compressed(os.path.join(OUT, "data_%dk.npz" % (n // 1000)),
                             x=X, y=yflat, ylen=np.array(ylens, np.int32),
