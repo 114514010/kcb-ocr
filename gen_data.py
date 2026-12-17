@@ -14,6 +14,7 @@ KCB-OCR 合成数据生成器（S2）
   s2/synth_peek_500.png    目检拼图
   s2/data_12k.npz          x uint8[N,32,320] / y int32 变长拼接 / ylen int32 / texts
 """
+import io
 import os
 import sys
 import numpy as np
@@ -21,11 +22,13 @@ from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
+
 def _first_exist(*ps):
     for p in ps:
         if os.path.exists(p):
             return p
     return ps[0]
+
 
 CHARSET = _first_exist(os.path.join(HERE, "charset.txt"),
                        os.path.join(os.path.dirname(HERE), "charset", "charset.txt"))
@@ -53,15 +56,18 @@ _font_cache = {}
 
 
 def load_charset():
-    with open(CHARSET, encoding="utf-8") as f:
-        lines = [l.rstrip("\n") for l in f]
+    with open(CHARSET, encoding="utf-8-sig") as f:
+        lines = [l.rstrip("\n") for l in f if l.strip() != ""]
     assert lines[0] == "<blank>", "第 0 行必须是 <blank>"
     return lines
 
 
 def load_words():
+    """容错读词表：去 BOM、去空行、去行首行尾空白。Excel 另存的 csv 也能吃。"""
     import csv
-    rows = list(csv.DictReader(open(WORDS, encoding="utf-8-sig")))
+    with open(WORDS, encoding="utf-8-sig") as f:
+        txt = "\n".join(l for l in f.read().splitlines() if l.strip())
+    rows = list(csv.DictReader(io.StringIO(txt)))
     words, weights = [], []
     for r in rows:
         w = (r.get("词") or "").strip()
