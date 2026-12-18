@@ -55,7 +55,8 @@ def main():
     # ---- 1. 开跑前自检：别人在跑就别抢 CPU，有旧权重就别静默覆盖 ----
     busy = [p for p, _ in other_train_pids()]
     olds = sorted([f for f in os.listdir(args.out)
-                   if f.startswith("cls_epoch_") and f.endswith(".weights.h5")])
+                   if f.startswith("cls_epoch_") and f.endswith(".weights.h5")
+                   and "_partial" not in f and "_degenerate" not in f])
     bad = []
     if busy:
         bad.append("已有训练进程在跑（pid %s）：先 pkill -9 -f \"train[.]py\"" % ", ".join(str(p) for p in busy))
