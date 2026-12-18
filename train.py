@@ -104,10 +104,15 @@ def main():
     log = open(os.path.join(args.out, "train_log.txt"), "a", encoding="utf-8")
 
     def P(*a):
-        s = " ".join(str(x) for x in a)
+        # 每行都带墙钟时间戳（HH:MM:SS），方便和截图/系统日志对时；
+        # 跨零点时靠启动那行 [boot] 的完整日期区分
+        s = "[%s] %s" % (time.strftime("%H:%M:%S"), " ".join(str(x) for x in a))
         print(s, flush=True)
         log.write(s + "\n")
         log.flush()
+
+    P("[boot] %s  pid %d  %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), os.getpid(),
+                                 " ".join(sys.argv[1:]) or "（无参数）"))
 
     with open(args.charset, encoding="utf-8") as f:
         lines = [l.rstrip("\n") for l in f]
