@@ -19,6 +19,7 @@ KCB-OCR 阶段一：多标签分类预训练（治 CTC 塌缩的第一步）
   python3 cls_train.py --epochs 3 --resume        # 从最近的 epoch 文件续跑
 """
 import argparse
+import json
 import os
 import sys
 import time
@@ -26,7 +27,8 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from model_def import build_all, mem_mb, T, H_IN, W_IN  # noqa: E402
+from model_def import (build_all, mem_mb, T, H_IN, W_IN,  # noqa: E402
+                       other_train_pids, append_verify)
 
 
 def main():
@@ -43,8 +45,26 @@ def main():
     ap.add_argument("--out", default=os.path.join(HERE, "cls"))
     ap.add_argument("--threads", type=int, default=6)
     ap.add_argument("--log-every", type=int, default=5)
+    ap.add_argument("--force", action="store_true", help="跳过开跑前自检（已有旧权重 / 已有别的训练进程 也强行开始）")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
+
+    # ---- 1. 开跑前自检：别人在跑就别抢 CPU，有旧权重就别静默覆盖 ----
+    busy = [p for p, _ in other_train_pids()]
+    olds = sorted([f for f in os.listdir(args.out)
+                   if f.startswith("cls_epoch_") and f.endswith(".weights.h5")])
+    bad = []
+    if busy:
+        bad.append("已有训练进程在跑（pid %s）：先 pkill -9 -f \"train[.]py\"" % ", ".join(str(p) for p in busy))
+    if olds and not args.resume:
+        bad.append("cls/ 里已有 %d 个旧权重（%s）：接着跑加 --resume，要从零开始先删或加 --force" % (
+            len(olds), ", ".join(olds[:6])))
+    if bad and not args.force:
+        print("[abort] 开跑前自检没通过：", flush=True)
+        for b in bad:
+            print("  - " + b, flush=True)
+        print("[abort] 确认要硬跑就在命令末尾加 --force", flush=True)
+        sys.exit(3)
 
     import tensorflow as tf
     tf.config.threading.set_intra_op_parallelism_threads(args.threads)
@@ -177,6 +197,20 @@ def main():
         model.save_weights(os.path.join(args.out, "cls_epoch_%d.weights.h5" % (ep + 1)))
         m_bb.save_weights(os.path.join(args.out, "backbone.weights.h5"))
         exact, tot, prec, rec, f1, emp_ok, emp_n = eval_holdout()
+        # ---- 3. 收尾自动化：每轮成绩落账，顺带清掉 --steps 残件 ----
+        with open(os.path.join(args.out, "verify.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps({"epoch": ep + 1, "loss": round(run / max(nb, 1), 4),
+                                "exact": exact, "tot": tot, "prec": round(prec, 4),
+                                "rec": round(rec, 4), "f1": round(f1, 4),
+                                "empty_ok": emp_ok, "empty_n": emp_n,
+                                "sps": round((time.time() - t0) / max(nb, 1), 3)},
+                               ensure_ascii=False) + "\n")
+        for f in os.listdir(args.out):
+            if f.endswith("_partial.weights.h5"):
+                try:
+                    os.remove(os.path.join(args.out, f))
+                except OSError:
+                    pass
         P("[epoch %d] loss %.4f  ★字集合全对 %d/%d = %.1f%%  P %.3f R %.3f F1 %.3f  空课 %d/%d  当前内存 %.0fMB  用时 %.1f 分钟" % (
             ep + 1, run / max(nb, 1), exact, tot, 100.0 * exact / tot, prec, rec, f1,
             emp_ok, emp_n, mem_mb(), (time.time() - t0) / 60))
