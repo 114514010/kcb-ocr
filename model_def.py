@@ -17,6 +17,8 @@ build_all(C) 返回三个**共享同一套权重**的模型：
   池化宽度刻意后置：block1 (2,1) 保笔画 → block2 (2,2) → block3 (2,2) → block4 (2,1)
   H 32→16→8→4→2，W 320→320→160→80→80，沿 H 均值池化得 T=80
 """
+import json
+import os
 import numpy as np
 
 T, H_IN, W_IN = 80, 32, 320
@@ -80,3 +82,74 @@ def mem_mb():
     except Exception:
         pass
     return -1.0
+
+
+# ===================== 开跑前自检 + 成绩记账（两个训练脚本共用） =====================
+def _ppid_chain():
+    """自己的祖先进程 pid 集合（timeout / nohup / bash 包一层，它们的 cmdline 里也有脚本名）。"""
+    chain, pid = set(), os.getpid()
+    for _ in range(16):
+        try:
+            with open("/proc/%d/status" % pid) as f:
+                for line in f:
+                    if line.startswith("PPid:"):
+                        pid = int(line.split()[1])
+                        break
+                else:
+                    break
+        except OSError:
+            break
+        if pid <= 1:
+            break
+        chain.add(pid)
+    return chain
+
+
+def other_train_pids():
+    """找别的正在跑 train.py / cls_train.py 的 python 进程（不算自己，也不算自己的父进程）。"""
+    me, chain = os.getpid(), _ppid_chain()
+    out = []
+    try:
+        for p in os.listdir("/proc"):
+            if not p.isdigit() or int(p) == me or int(p) in chain:
+                continue
+            try:
+                with open("/proc/%s/cmdline" % p, "rb") as f:
+                    cmd = f.read().decode("utf-8", "ignore").replace("\0", " ").strip()
+            except OSError:
+                continue
+            if not cmd:
+                continue
+            if not os.path.basename(cmd.split()[0]).startswith("python"):
+                continue
+            if "train.py" in cmd or "cls_train.py" in cmd:
+                out.append((int(p), cmd[:90]))
+    except OSError:
+        pass
+    return out
+
+
+def verify_path(out):
+    return os.path.join(out, "verify.jsonl")
+
+
+def read_verify(out):
+    """读历史每轮成绩；坏行跳过。"""
+    hist = []
+    p = verify_path(out)
+    if os.path.exists(p):
+        with open(p, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    hist.append(json.loads(line))
+                except Exception:
+                    pass
+    return hist
+
+
+def append_verify(out, rec):
+    with open(verify_path(out), "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
