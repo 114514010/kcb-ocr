@@ -6,7 +6,9 @@ KCB-OCR 阶段一：多标签分类预训练（治 CTC 塌缩的第一步）
 做什么
   输入还是那张 32×320 的格子图，输出 C=321 维 sigmoid：
   这一格里「出现过哪些字」（顺序无关，重复字只算一次；空格目标是全 0）。
-  分类不存在「全输出 blank」这种讨好所有样本的退化解，所以不会像 CTC 那样一上来就塌。
+  它不像 CTC 那样天生偏向「什么都不输出」，但正位只占 0.8%，pos_weight 配小了
+  照样会退化成「全押负」（tp=0，还白拿空课满分）。所以：pos_weight 默认按 (1-p)/p
+  自动算（≈126），任一轮 tp=0 直接判退化、存 _degenerate 权重、exit 2。
 
 产物
   cls/backbone.weights.h5     主干权重（train.py --init 直接吃这个）
@@ -41,7 +43,8 @@ def main():
     ap.add_argument("--steps", type=int, default=0, help=">0 时只跑这么多步，用于冒烟")
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--holdout", type=int, default=128)
-    ap.add_argument("--pos-weight", type=float, default=5.0, help="正样本加权，抵消 321 维里绝大多数是 0")
+    ap.add_argument("--pos-weight", type=float, default=0.0,
+                    help="正样本加权；0=按数据自动算 (1-p)/p（本数据集约 120）。写死 5 会退化成常数解")
     ap.add_argument("--out", default=os.path.join(HERE, "cls"))
     ap.add_argument("--threads", type=int, default=6)
     ap.add_argument("--log-every", type=int, default=5)
@@ -109,6 +112,15 @@ def main():
         N, C, X.shape, nchar.mean(), int((nchar == 0).sum()), mem_mb()))
     if unknown:
         P("[warn] 字表外的字（已忽略）：%s" % " ".join(list(unknown)[:20]))
+    # 正位占比极低（0.8%），pos_weight 必须按 (1-p)/p 配平，否则模型付极小代价就能全押负
+    p_pos = float(YM.mean())
+    auto_w = min(150.0, max(1.0, (1.0 - p_pos) / max(p_pos, 1e-6)))
+    pw = args.pos_weight if args.pos_weight and args.pos_weight > 0 else auto_w
+    P("[loss] 正位占比 %.4f%%（每格平均 %.1f 个字）  pos_weight = %.1f%s  负/正 = %.1f" % (
+        100 * p_pos, nchar.mean(), pw, "" if args.pos_weight else "（自动）",
+        (1 - p_pos) / max(p_pos, 1e-6)))
+    if pw < 20:
+        P("[warn] pos_weight 只有 %.1f，正位占比 %.2f%%，很可能重演「全押负」的常数解" % (pw, 100 * p_pos))
 
     _, m_bb, model = build_all(C)
     P("[model] 参数量 {:,} ({:.3f}M)  线程 %d".format(model.count_params(), model.count_params() / 1e6) % args.threads)
@@ -143,7 +155,8 @@ def main():
         f1 = 2 * prec * rec / max(1e-9, prec + rec)
         emp = gt.sum(axis=1) == 0
         emp_ok = int((pr[emp].sum(axis=1) == 0).sum()) if emp.any() else 0
-        return exact, len(ho_idx), prec, rec, f1, emp_ok, int(emp.sum())
+        return (exact, len(ho_idx), prec, rec, f1, emp_ok, int(emp.sum()),
+                tp, int(pr.sum()), int(gt.sum()))
 
     def batch_iter(bs, seed, pool):
         rs = np.random.default_rng(seed)
@@ -175,7 +188,7 @@ def main():
             with tf.GradientTape() as tape:
                 lg = model(xb, training=True)
                 loss = tf.nn.weighted_cross_entropy_with_logits(
-                    labels=yb, logits=lg, pos_weight=args.pos_weight)
+                    labels=yb, logits=lg, pos_weight=pw)
                 loss = tf.reduce_mean(loss)
             g = tape.gradient(loss, model.trainable_variables)
             opt.apply_gradients(zip(g, model.trainable_variables))
@@ -195,14 +208,18 @@ def main():
                 P("[done] 用时 %.1f 分钟" % ((time.time() - t_all) / 60))
                 return
         model.save_weights(os.path.join(args.out, "cls_epoch_%d.weights.h5" % (ep + 1)))
-        m_bb.save_weights(os.path.join(args.out, "backbone.weights.h5"))
-        exact, tot, prec, rec, f1, emp_ok, emp_n = eval_holdout()
+        exact, tot, prec, rec, f1, emp_ok, emp_n, tp, n_pred, n_gt = eval_holdout()
+        # 全零预测会白送「空课 20/20」，所以那个指标只当参考；真判据是 F1 与 tp
+        degenerate = (tp == 0)
         # ---- 3. 收尾自动化：每轮成绩落账，顺带清掉 --steps 残件 ----
         with open(os.path.join(args.out, "verify.jsonl"), "a", encoding="utf-8") as f:
             f.write(json.dumps({"epoch": ep + 1, "loss": round(run / max(nb, 1), 4),
                                 "exact": exact, "tot": tot, "prec": round(prec, 4),
                                 "rec": round(rec, 4), "f1": round(f1, 4),
+                                "tp": tp, "n_pred": n_pred, "n_gt": n_gt,
                                 "empty_ok": emp_ok, "empty_n": emp_n,
+                                "pos_weight": round(pw, 1),
+                                "degenerate": bool(degenerate),
                                 "sps": round((time.time() - t0) / max(nb, 1), 3)},
                                ensure_ascii=False) + "\n")
         for f in os.listdir(args.out):
@@ -211,9 +228,30 @@ def main():
                     os.remove(os.path.join(args.out, f))
                 except OSError:
                     pass
-        P("[epoch %d] loss %.4f  ★字集合全对 %d/%d = %.1f%%  P %.3f R %.3f F1 %.3f  空课 %d/%d  当前内存 %.0fMB  用时 %.1f 分钟" % (
-            ep + 1, run / max(nb, 1), exact, tot, 100.0 * exact / tot, prec, rec, f1,
-            emp_ok, emp_n, mem_mb(), (time.time() - t0) / 60))
+        P("[epoch %d] loss %.4f  ★字集合全对 %d/%d = %.1f%%  P %.3f R %.3f F1 %.3f" % (
+            ep + 1, run / max(nb, 1), exact, tot, 100.0 * exact / tot, prec, rec, f1))
+        P("          预测正位 %d / 真值正位 %d / 命中 %d；空课 %d/%d（全零预测也满分，仅参考）；"
+          "内存 %.0fMB  用时 %.1f 分钟" % (
+              n_pred, n_gt, tp, emp_ok, emp_n, mem_mb(), (time.time() - t0) / 60))
+        if not degenerate and n_pred > 3 * max(n_gt, 1):
+            P("[warn] 预测正位 %d 是真值 %d 的 %.1f 倍，偏向「多点亮」；轮数不足或 pos_weight 偏大，"
+              "看下一轮是否回落" % (n_pred, n_gt, n_pred / max(n_gt, 1)))
+        if degenerate:
+            if n_pred == 0:
+                why = "一个正位都没预测（全押负的常数解）"
+            else:
+                why = "预测了 %d 个正位但一个都没命中真值（常数偏置解）" % n_pred
+            P("[退化] %s。最后一轮权重改名 cls_epoch_%d_degenerate.weights.h5，不覆盖 backbone" % (why, ep + 1))
+            try:
+                os.replace(os.path.join(args.out, "cls_epoch_%d.weights.h5" % (ep + 1)),
+                           os.path.join(args.out, "cls_epoch_%d_degenerate.weights.h5" % (ep + 1)))
+            except OSError:
+                pass
+            P("[中止] 退化解不会靠多跑几轮自己变好，停止训练。先看 pos_weight（当前 %.1f，理论应 ≈%.0f），"
+              "再考虑把 lr 降到 5e-4 重来" % (pw, (1 - p_pos) / max(p_pos, 1e-6)))
+            sys.exit(2)
+        # 只有这轮不退化才把主干交出去（退化权重绝不能拿去 --init）
+        m_bb.save_weights(os.path.join(args.out, "backbone.weights.h5"))
 
     P("[done] 总用时 %.1f 分钟  末内存 %.0fMB" % ((time.time() - t_all) / 60, mem_mb()))
     P("[next] 主干已存 %s，接着跑 CTC 微调：python3 train.py --init cls/backbone.weights.h5 --lr 5e-4 --epochs 5" % (
