@@ -19,29 +19,19 @@ import time
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-T, H_IN, W_IN = 80, 32, 320
+sys.path.insert(0, HERE)
+from model_def import build_all, T, H_IN, W_IN  # noqa: E402
 
 
 def build_model(C, lr):
-    import tensorflow as tf
-    L = tf.keras.layers
-    inp = L.Input(shape=(H_IN, W_IN, 1), name="img")
+    """结构定义在 model_def.build_all 里；这里只取「CTC 模型」和「主干」两个出口。
 
-    def block(x, k, pool_w):
-        for _ in range(2):
-            x = L.Conv2D(k, 3, padding="same", use_bias=False)(x)
-            x = L.BatchNormalization()(x)
-            x = L.ReLU()(x)
-        return L.MaxPool2D(pool_size=(2, pool_w))(x)
+    两者共享同一批变量，所以把 cls_train 训练出的主干权重装进 m_bb，
+    CTC 头立刻继承「认字」能力——这是绕开 CTC 从零塌缩的关键。
+    """
+    m_ctc, m_bb, _ = build_all(C)
+    return m_ctc, m_bb
 
-    x = block(inp, 32, 1)      # 32x320 -> 16x320   ← 宽度先不压，保住笔画细节
-    x = block(x, 48, 2)        # 16x320 ->  8x160
-    x = block(x, 64, 2)        #  8x160 ->  4x 80
-    x = block(x, 96, 1)        #  4x 80 ->  2x 80   → 后接 H 均值池化得 T=80
-    x = L.Conv2D(C, 1, padding="same", name="logits_2d")(x)
-    x = L.Lambda(lambda t: tf.reduce_mean(t, axis=1), name="pool_h")(x)
-    out = L.Activation("linear", name="logits")(x)
-    return tf.keras.Model(inp, out)
 
 
 def mem_mb():
@@ -69,6 +59,10 @@ def main():
     ap.add_argument("--holdout", type=int, default=128, help="每轮在固定验证集上测整串正确率")
     ap.add_argument("--out", default=os.path.join(HERE, "ckpt"))
     ap.add_argument("--threads", type=int, default=6, help="TF 算子内并行线程数：平板 6，小机器 2")
+    ap.add_argument("--drop-empty", action="store_true",
+                    help="训练池里彻底剔除空课样本（验证集仍保留）。空课=纯 blank 标签，会给「全输出 blank」持续加分")
+    ap.add_argument("--init", default="", help="用 cls_train.py 产出的骨架权重初始化主干，如 cls/backbone.weights.h5")
+    ap.add_argument("--log-every", type=int, default=5, help="每 N 步打一次进度（含内存/ETA），越小越密")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
 
@@ -106,8 +100,14 @@ def main():
     N = X.shape[0]
     P("[data] %d 条  C=%d  x=%s  标签均长 %.1f  内存 %.0fMB" % (N, C, X.shape, YLEN.mean(), mem_mb()))
 
-    model = build_model(C, args.lr)
+    model, model_bb = build_model(C, args.lr)
     P("[model] 参数量 {:,} ({:.3f}M)  线程 %d".format(model.count_params(), model.count_params() / 1e6) % args.threads)
+    if args.init:
+        if os.path.exists(args.init):
+            model_bb.load_weights(args.init)
+            P("[init] 主干已从 %s 载入（CTC 头共享同一批变量，直接继承）" % args.init)
+        else:
+            P("[init] 警告：%s 不存在，按随机初始化继续" % args.init)
     opt = tf.keras.optimizers.Adam(args.lr)
 
     start_ep = 0
@@ -164,7 +164,10 @@ def main():
     t_all = time.time()
 
     for ep in range(start_ep, int(np.ceil(total_ep))):
-        pool = pool_no_empty if ep < args.no_empty_epochs else base_pool
+        if args.drop_empty:
+            pool = pool_no_empty
+        else:
+            pool = pool_no_empty if ep < args.no_empty_epochs else base_pool
         lr_ep = args.lr * (0.65 ** max(0, ep - 2))       # 前几轮满速，之后逐轮衰减
         try:
             opt.learning_rate.assign(lr_ep)
@@ -189,7 +192,7 @@ def main():
             run += float(loss)
             nb += 1
             step_done += 1
-            if nb % 20 == 0:
+            if nb % max(1, args.log_every) == 0:
                 el = time.time() - t0
                 sps = el / nb
                 left = max(0, n_batch - nb)
