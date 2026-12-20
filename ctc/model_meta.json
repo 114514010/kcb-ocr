@@ -1,0 +1,11 @@
+{
+ "T": 80,
+ "charset_size": 319,
+ "output_type": "logits",
+ "quant": "dynamic_int8_w",
+ "src_weights": "ctc_crease_best.weights.h5",
+ "real35": {
+  "acc": "31/35",
+  "cer": 0.05
+ }
+}
